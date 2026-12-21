@@ -1,8 +1,8 @@
-# MobiDive
+# NanoChute
 
 **A Skydive-inspired mobile agent runtime for Android.** Speak while the agent navigates. Interrupt a pending action, change the goal and let the model decide the next step from the current UI.
 
-MobiDive 是一个 Android 研究原型。它将持续录音、模型决策和手机操作放在互不阻塞的工作线程上。用户可以在模型思考时插话，已提交给 Android 的操作会保留。普通导航在单次会话授权后可连续执行。
+NanoChute 是一个 Android 研究原型。它将持续录音、模型决策和手机操作放在互不阻塞的工作线程上。用户可以在模型思考时插话，已提交给 Android 的操作会保留。普通导航在单次会话授权后可连续执行。
 
 > **v0.1 的范围**　支持控件树导航、音频直接交给模型、可中途改口的多步执行和离线模拟。真实语音模式需要另行提供模型服务。APK 不包含模型权重。当前通过重叠的有限请求实现交互，尚未集成原生双工音画模型、语音播报或硬件调度器。与 OpenAI 无隶属关系。
 
@@ -21,11 +21,12 @@ python build.py all
 ```
 
 - `test` 运行不依赖 Android 的 JVM 测试。覆盖合成 PCM、WAV 封装、协议校验、离线模拟、插话、取消、重复提交及过期界面。
-- `apk` 仅打包，`all` 先测试再编译并验证调试签名。Windows 默认输出到 `D:/CodexArtifacts/MobiDive`，其他系统默认使用 `~/MobiDiveBuilds`。通过 `--out` 可指定源码树外的目录。每次使用新的子目录，保留同一枚本地调试签名。调试密钥不用于发布。
+- `apk` 仅打包，`all` 先测试再编译并验证调试签名。Windows 默认输出到 `D:/CodexArtifacts/NanoChute`，其他系统默认使用 `~/NanoChuteBuilds`。通过 `--out` 可指定源码树外的目录。每次使用新的子目录，保留同一枚本地调试签名。调试密钥不用于发布。
+- 从 MobiDive 0.1.0 升级时，NanoChute 保留 Android 应用 ID `io.mobidive.app` 和无障碍服务组件名。使用默认构建目录时，若尚未生成新密钥，构建脚本会复用旧默认目录中的调试密钥。曾自定义输出目录的开发者可继续传入原来的 `--out`。
 - 安装时使用构建结束打印的文件路径。只在专用测试设备和不含个人数据的应用内试用。
 
 ```sh
-adb install -r /path/to/MobiDive-debug.apk
+adb install -r /path/to/NanoChute-debug.apk
 ```
 
 ## 连接语音与决策模型
@@ -46,7 +47,7 @@ adb reverse tcp:48778 tcp:48778
 ```
 
 1. 先运行离线模拟，再配置模型地址、模型名和你自己的凭据。非回环地址需使用 HTTPS。请勿将凭据写进源码。
-2. 在应用中授予麦克风、通知权限，在系统无障碍设置中启用 MobiDive。仅在你信任系统和模型提供方时授权。
+2. 在应用中授予麦克风、通知权限，在系统无障碍设置中启用 NanoChute。仅在你信任系统和模型提供方时授权。
 3. 先用 **语音预览**，切换到一个普通测试页面后，说出目标。回到应用查看模型建议的动作和控件编号。预览不会点击，但仍会执行音频理解及 UI 观察。
 4. 如需真实导航，切换到 **允许执行低风险操作** 并确认本次会话。试着在第一次点击前修改目的地。可随时从通知栏或应用中停止。锁屏或达到五分钟也会结束会话。
 

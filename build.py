@@ -15,6 +15,20 @@ PKG = Path("io/mobidive/app")
 SRC = MAIN / "java" / PKG
 SDK_VERSION = "android-34"
 TOOLS_VERSION = "35.0.0"
+DEFAULT_OUT = Path("D:/CodexArtifacts/NanoChute") if os.name == "nt" else Path.home() / "NanoChuteBuilds"
+DEBUG_APK = "NanoChute-debug.apk"
+
+
+def debug_key(base):
+    """Keep the original debug certificate for upgrades on existing development machines."""
+    key = base / "nanochute-debug.jks"
+    if key.exists():
+        return key
+    previous = base / "mobidive-debug.jks"
+    if not previous.exists() and base == DEFAULT_OUT.resolve():
+        old_dir = "MobiDive" if os.name == "nt" else "MobiDiveBuilds"
+        previous = base.parent / old_dir / "mobidive-debug.jks"
+    return previous if previous.is_file() else key
 
 
 def tool(folder, name):
@@ -26,8 +40,7 @@ def main():
     parser.add_argument("mode", choices=["test", "apk", "all"], default="all", nargs="?")
     parser.add_argument("--sdk", default=os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT"))
     parser.add_argument("--jdk", default=os.environ.get("JAVA_HOME"))
-    parser.add_argument("--out", type=Path, default=Path("D:/CodexArtifacts/MobiDive") if os.name == "nt"
-                        else Path.home() / "MobiDiveBuilds")
+    parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     args = parser.parse_args()
     if args.mode != "test" and not args.sdk:
         parser.error("Set ANDROID_HOME or --sdk")
@@ -75,16 +88,16 @@ def main():
     with zipfile.ZipFile(build / "base.apk", "a", zipfile.ZIP_DEFLATED) as apk:
         apk.write(build / "classes.dex", "classes.dex")
     run(tool(tools, "zipalign"), "-f", "4", "base.apk", "aligned.apk")
-    key = base / "mobidive-debug.jks"
+    key = debug_key(base)
     if not key.exists():
         run(tool(jdk, "keytool"), "-genkeypair", "-keystore", key, "-storepass", "android",
-            "-keypass", "android", "-alias", "debug", "-dname", "CN=MobiDive Local Debug",
+            "-keypass", "android", "-alias", "debug", "-dname", "CN=NanoChute Local Debug",
             "-keyalg", "RSA", "-keysize", "2048", "-validity", "3650", "-noprompt")
     sign = java + ["-jar", tools / "lib/apksigner.jar"]
     run(*sign, "sign", "--ks", key, "--ks-pass", "pass:android",
-        "--out", "MobiDive-debug.apk", "aligned.apk")
-    run(*sign, "verify", "--verbose", "MobiDive-debug.apk")
-    print("Verified:", build / "MobiDive-debug.apk")
+        "--out", DEBUG_APK, "aligned.apk")
+    run(*sign, "verify", "--verbose", DEBUG_APK)
+    print("Verified:", build / DEBUG_APK)
 
 
 if __name__ == "__main__":

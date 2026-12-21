@@ -156,7 +156,8 @@ public final class DiveService extends Service {
                 new Intent(this, DiveService.class).setAction(STOP), immutable);
         Notification n = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .setContentTitle(execute ? "MobiDive · 语音操作中" : "MobiDive · 只预览")
+                .setContentTitle(getString(execute ? R.string.notification_live : R.string.notification_preview,
+                        getString(R.string.app_name)))
                 .setContentText("麦克风已开 · 点此查看会话记录")
                 .setOngoing(true).setOnlyAlertOnce(true).setContentIntent(open)
                 .addAction(new Notification.Action.Builder(null, "停止", stop).build()).build();

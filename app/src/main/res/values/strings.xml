@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name" translatable="false">NanoChute</string>
+    <string name="enable_accessibility">在无障碍设置中开启 %1$s</string>
+    <string name="accessibility_prompt">%1$s 需要读取前台应用的控件文本，并在执行模式下操作界面。请在系统设置中找到 %1$s 并开启服务。</string>
+    <string name="notification_live">%1$s · 语音操作中</string>
+    <string name="notification_preview">%1$s · 只预览</string>
+</resources>

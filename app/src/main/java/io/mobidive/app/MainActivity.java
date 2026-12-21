@@ -76,7 +76,7 @@ public final class MainActivity extends Activity {
         ImageView mark = new ImageView(this);
         mark.setImageResource(getApplicationInfo().icon);
         header.addView(mark, new LinearLayout.LayoutParams(px(40), px(40)));
-        cell(header, text("MobiDive", 25, NAVY, true), 1, 9);
+        cell(header, text(getString(R.string.app_name), 25, NAVY, true), 1, 9);
         state = text("", 13, TEAL, true);
         state.setPadding(px(12), px(6), px(12), px(6));
         cell(header, state, 0, 4);
@@ -193,7 +193,8 @@ public final class MainActivity extends Activity {
             primary.setTextColor(busy ? RED : NAVY);
             paint(primary, busy ? BLUSH : MINT);
         }
-        update(access, canRead ? "无障碍已开启   ·   管理" : "在无障碍设置中开启 MobiDive");
+        update(access, canRead ? "无障碍已开启   ·   管理"
+                : getString(R.string.enable_accessibility, getString(R.string.app_name)));
         update(media, ready ? "麦克风与通知已开启   ·   管理" : "授权麦克风与通知");
         update(backends, "语音  " + (audio.remote() ? "远端" : "本机")
                 + "   /   决策  " + (decision.remote() ? "远端" : "本机"));
@@ -213,7 +214,7 @@ public final class MainActivity extends Activity {
         if (!mediaReady()) { requestMedia(); return; }
         if (ScreenService.current() == null) {
             new AlertDialog.Builder(this).setTitle("开启无障碍服务")
-                    .setMessage("MobiDive 需要读取前台应用的控件文本，并在执行模式下操作界面。请在系统设置中找到 MobiDive 并开启服务。")
+                    .setMessage(getString(R.string.accessibility_prompt, getString(R.string.app_name)))
                     .setNegativeButton("取消", null)
                     .setPositiveButton("打开设置", (d, i) -> access.performClick()).show();
             return;
