@@ -1,11 +1,13 @@
 package io.mobidive.app;
 
 import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.GestureDescription;
 import android.app.KeyguardManager;
 import android.content.Intent;
+import android.graphics.Path;
 import android.graphics.Rect;
+import android.graphics.Region;
 import android.os.Build;
-import android.os.Bundle;
 import android.os.PowerManager;
 import android.text.InputType;
 import android.view.Display;
@@ -19,14 +21,15 @@ import org.json.JSONObject;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.regex.Pattern;
 
-/** Inspect a window on demand. Only freshly resolved, numbered nodes may receive actions. */
-public final class ScreenService extends AccessibilityService implements Surface {
+/** A session samples the foreground app. Event callbacks only invalidate pending frames. */
+public final class ScreenService extends AccessibilityService {
     private static final Pattern PRIVATE_WINDOW = Pattern.compile(
             "permissioncontroller|permissionmanager|packageinstaller|securitycenter|securitycore"
             + "|credentialmanager|credentialselector|keyguard|biometric|intentresolver"
@@ -35,8 +38,9 @@ public final class ScreenService extends AccessibilityService implements Surface
     private static final AtomicLong windowEpoch = new AtomicLong();
     private static volatile ScreenService live;
     private final AtomicLong contentRevision = new AtomicLong();
-    // Only the session's worker uses this lock. Service callbacks never wait for it.
+    // Serialize the sampler and dispatch rechecks. Main-thread callbacks never wait for them.
     private final Object reads = new Object();
+    private final AndroidFrames frames = new AndroidFrames();
     private volatile int observedWindow = -1;
 
     public static ScreenService current() { return live; }
@@ -74,65 +78,88 @@ public final class ScreenService extends AccessibilityService implements Surface
         }
     }
 
-    /** Call from the session worker. No framework node references escape the snapshot. */
-    @Override public Scene observe() throws Exception {
-        synchronized (reads) { return capture().scene; }
+    /** Only a live session has a sampler. No framework node references escape to the planner. */
+    Surface session(boolean vision, BooleanSupplier active) {
+        boolean pixels = vision && Build.VERSION.SDK_INT >= 34;
+        return new Surface() {
+            @Override public Scene observe() throws Exception {
+                synchronized (reads) { return capture(pixels, active).scene; }
+            }
+
+            @Override public boolean perform(Scene expected, Action action, BooleanSupplier valid)
+                    throws Exception {
+                if (expected == null || action == null || !action.executable()) return false;
+                synchronized (reads) {
+                    if (!active.getAsBoolean() || !valid.getAsBoolean()) return false;
+                    Snapshot fresh;
+                    try {
+                        fresh = capture(pixels, active);
+                    } catch (IllegalStateException changed) {
+                        // A transition during verification discards this action. The sampler
+                        // must provide a new eligible window before any subsequent plan.
+                        return false;
+                    }
+                    return commit(fresh, expected, action, valid);
+                }
+            }
+        };
     }
 
     /** True means Android accepted a request. Task success requires another observation. */
-    @Override public boolean perform(Scene expected, Action action, BooleanSupplier valid)
-            throws Exception {
-        if (expected == null || action == null || !action.executable()) return false;
-        synchronized (reads) {
-            return commit(expected, action, valid);
-        }
-    }
-
-    private boolean commit(Scene expected, Action action, BooleanSupplier valid) throws Exception {
-        if (!valid.getAsBoolean()) return false;
-        Snapshot fresh = capture();
+    private boolean commit(Snapshot fresh, Scene expected, Action action, BooleanSupplier valid) {
         if (!fresh.scene.sameSurface(expected)
                 || !fresh.scene.text.equals(expected.text)) return false;
 
-        boolean global = "home".equals(action.op) || "back".equals(action.op);
-        AccessibilityNodeInfo node = null;
-        Bundle args = null;
-        int code;
-        if (global) {
-            code = "home".equals(action.op) ? GLOBAL_ACTION_HOME : GLOBAL_ACTION_BACK;
-        } else {
-            if (action.target < 1 || action.target > fresh.targets.size()) return false;
-            Target selected = fresh.targets.get(action.target - 1);
-            node = selected.node;
-            // The app may have recycled a row while the rest of the tree was read.
-            if (!node.refresh() || !node.isVisibleToUser() || !node.isEnabled()
-                    || protectedNode(node) || !fresh.matches(node)) return false;
-            Target updated = new Target(node);
-            if (!updated.identity.equals(selected.identity)
-                    || !updated.label.equals(selected.label)) return false;
-            switch (action.op) {
-                case "tap": code = updated.tap; break;
-                case "scroll_up": code = updated.up; break;
-                case "scroll_down": code = updated.down; break;
-                // The current Action policy blocks type. Keep editor checks here as
-                // a second boundary for any future explicit approval flow.
-                case "type":
-                    code = updated.type;
-                    if (action.text == null || action.text.trim().isEmpty()
-                            || action.text.length() > 256
-                            || action.text.codePoints().anyMatch(Character::isISOControl)) return false;
-                    args = new Bundle();
-                    args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                            action.text);
-                    break;
-                default: return false;
-            }
-            if (code == 0) return false;
+        if ("tap_xy".equals(action.op)) {
+            if (expected.jpeg == null || expected.jpeg.length == 0
+                    || !Arrays.equals(expected.jpeg, fresh.scene.jpeg) || !action.validPoint()) return false;
+            Rect bounds = fresh.bounds;
+            int x = bounds.left + Math.round(action.x * (bounds.width() - 1) / 999f);
+            int y = bounds.top + Math.round(action.y * (bounds.height() - 1) / 999f);
+            if (!fresh.allowsPoint(x, y) || !exposed(getWindows(), fresh.window, x, y)) return false;
+            Path path = new Path();
+            path.moveTo(x, y);
+            GestureDescription tap = new GestureDescription.Builder()
+                    .addStroke(new GestureDescription.StrokeDescription(path, 0, 60)).build();
+            return unlocked() && fresh.current() && valid.getAsBoolean()
+                    && dispatchGesture(tap, null, null);
         }
-
+        if ("home".equals(action.op) || "back".equals(action.op)) {
+            int code = "home".equals(action.op) ? GLOBAL_ACTION_HOME : GLOBAL_ACTION_BACK;
+            return unlocked() && fresh.current() && valid.getAsBoolean() && performGlobalAction(code);
+        }
+        AccessibilityNodeInfo node = targetNode(fresh, action);
+        if (node == null) return false;
+        int code = fresh.targets.get(action.target - 1).code(action.op);
         // No model calls or tree traversal between the cancellation check and dispatch.
-        if (!unlocked() || !fresh.current() || !valid.getAsBoolean()) return false;
-        return global ? performGlobalAction(code) : node.performAction(code, args);
+        return unlocked() && fresh.current() && valid.getAsBoolean() && node.performAction(code);
+    }
+
+    static AccessibilityNodeInfo targetNode(Snapshot fresh, Action action) {
+        if (!action.executable() || action.target < 1 || action.target > fresh.targets.size()) return null;
+        Target selected = fresh.targets.get(action.target - 1);
+        AccessibilityNodeInfo node = selected.node;
+        // The app may have recycled a row while the rest of the tree was read.
+        if (!node.refresh() || !node.isVisibleToUser() || !node.isEnabled()
+                || protectedNode(node) || !fresh.matches(node)) return null;
+        Target updated = new Target(node);
+        if (!updated.identity.equals(selected.identity) || !updated.label.equals(selected.label)
+                || updated.code(action.op) == 0 || !fresh.current()) return null;
+        return node;
+    }
+
+    /** Android lists interactive windows from front to back. Never tap through an overlay. */
+    static boolean exposed(List<AccessibilityWindowInfo> windows, int window, int x, int y) {
+        Region region = new Region();
+        for (AccessibilityWindowInfo w : windows) {
+            if (w.getDisplayId() != Display.DEFAULT_DISPLAY) continue;
+            w.getRegionInScreen(region);
+            if (region.contains(x, y)) {
+                return w.getId() == window && w.isActive() && w.isFocused()
+                        && w.getType() == AccessibilityWindowInfo.TYPE_APPLICATION;
+            }
+        }
+        return false;
     }
 
     private boolean unlocked() {
@@ -142,26 +169,53 @@ public final class ScreenService extends AccessibilityService implements Surface
                 && lock != null && !lock.isKeyguardLocked() && !lock.isDeviceLocked();
     }
 
-    private Snapshot capture() throws Exception {
-        if (!unlocked() || !clearCache()) throw new IllegalStateException("屏幕未解锁或服务未就绪");
+    private Snapshot capture(boolean pixels, BooleanSupplier active) throws Exception {
+        if (pixels) frames.awaitSlot();
         long epoch = windowEpoch.get(), revision = contentRevision.get();
+        BooleanSupplier current = () -> epoch == windowEpoch.get() && revision == contentRevision.get()
+                && active.getAsBoolean() && !Thread.currentThread().isInterrupted();
+        Snapshot before = read(epoch, current);
+        if (!pixels) return before;
+        AndroidFrames.Frame frame = frames.capture(this, before.window, before.bounds, before.masks);
+        // Re-read with a cold framework cache. A late event alone is not sufficient
+        // protection against associating a new frame with stale labels or redactions.
+        Snapshot after = read(epoch, current);
+        if (!before.scene.sameSurface(after.scene) || !before.scene.text.equals(after.scene.text)) {
+            throw new IllegalStateException("截图期间窗口已变化");
+        }
+        after.scene = after.withFrame(frame);
+        return after;
+    }
+
+    private Snapshot read(long epoch, BooleanSupplier current) throws Exception {
+        if (!current.getAsBoolean() || !unlocked() || !clearCache()) {
+            throw new IllegalStateException("屏幕未解锁或服务未就绪");
+        }
         AccessibilityNodeInfo root = getRootInActiveWindow();
+        observedWindow = root == null ? -1 : root.getWindowId();
+        Snapshot snapshot = readTree(root, getPackageName(), epoch, current);
+        if (!unlocked() || !snapshot.current()) throw new IllegalStateException("界面已变化");
+        return snapshot;
+    }
+
+    static Snapshot readTree(AccessibilityNodeInfo root, String appId, long epoch,
+                             BooleanSupplier current) throws Exception {
         AccessibilityWindowInfo w = root == null ? null : root.getWindow();
         if (w == null || w.getDisplayId() != Display.DEFAULT_DISPLAY || !w.isActive()
                 || !w.isFocused() || w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION
-                || w.isInPictureInPictureMode() || root.getPackageName() == null) {
+                || w.isInPictureInPictureMode() || root.getPackageName() == null
+                || root.getWindowId() != w.getId()) {
             throw new IllegalStateException("请切换至前台应用");
         }
         String pkg = root.getPackageName().toString();
-        if (pkg.isEmpty() || pkg.equals(getPackageName()) || PRIVATE_WINDOW.matcher(pkg).find()) {
+        if (pkg.isEmpty() || pkg.equals(appId) || pkg.equals("android")
+                || PRIVATE_WINDOW.matcher(pkg).find()) {
             throw new IllegalStateException("当前窗口不允许自动操作");
         }
-
-        observedWindow = w.getId();
-        Snapshot snapshot = new Snapshot(pkg, observedWindow, epoch, revision);
+        Snapshot snapshot = new Snapshot(pkg, w, epoch, current);
         snapshot.visit(root, 0, null);
         snapshot.finish();
-        if (!unlocked() || !snapshot.current()) throw new IllegalStateException("界面已变化");
+        if (!snapshot.current()) throw new IllegalStateException("界面已变化");
         return snapshot;
     }
 
@@ -187,7 +241,7 @@ public final class ScreenService extends AccessibilityService implements Surface
                 .replaceAll("[\\p{Cntrl}\\p{Cf}\\p{Zl}\\p{Zp}]+", " ").trim();
     }
 
-    private static final class Target {
+    static final class Target {
         final AccessibilityNodeInfo node;
         final int tap, type, up, down;
         final String identity, label, status;
@@ -206,8 +260,7 @@ public final class ScreenService extends AccessibilityService implements Surface
                     + (n.isCheckable() ? n.isChecked() ? " checked" : " unchecked" : "");
             Rect bounds = new Rect();
             n.getBoundsInScreen(bounds);
-            boolean editor = n.isEditable() || n.getInputType() != 0
-                    || String.valueOf(n.getClassName()).endsWith("EditText");
+            boolean editor = editor(n);
             // Do not include existing editor values in the model's context.
             String name = shortText(editor ? n.getHintText() : n.getText());
             if (name.isEmpty() && !editor) name = shortText(n.getContentDescription());
@@ -224,6 +277,15 @@ public final class ScreenService extends AccessibilityService implements Surface
 
         boolean actionable() { return node.isEnabled() && (tap | type | up | down) != 0; }
 
+        int code(String operation) {
+            switch (operation) {
+                case "tap": return tap;
+                case "scroll_up": return up;
+                case "scroll_down": return down;
+                default: return 0;
+            }
+        }
+
         String describe(int id) {
             String name = label.isEmpty() ? childText : label;
             if (name.isEmpty()) {
@@ -237,28 +299,61 @@ public final class ScreenService extends AccessibilityService implements Surface
         }
     }
 
+    private static boolean editor(AccessibilityNodeInfo node) {
+        return node.isEditable() || node.getInputType() != 0
+                || String.valueOf(node.getClassName()).endsWith("EditText");
+    }
+
     /** Only this ephemeral object owns live node handles. */
-    private final class Snapshot {
+    static final class Snapshot {
         final String pkg;
         final int window;
-        final long epoch, revision;
+        final Rect bounds = new Rect();
+        final List<Rect> masks = new ArrayList<>();
+        final List<Rect> selection = new ArrayList<>();
+        final BooleanSupplier valid;
         final MessageDigest digest;
         final List<Target> targets = new ArrayList<>();
         final StringBuilder visibleText = new StringBuilder();
         int remaining = 512;
         Scene scene;
 
-        Snapshot(String pkg, int window, long epoch, long revision) throws Exception {
+        Snapshot(String pkg, AccessibilityWindowInfo w, long epoch, BooleanSupplier valid)
+                throws Exception {
             this.pkg = pkg;
-            this.window = window;
-            this.epoch = epoch;
-            this.revision = revision;
+            this.window = w.getId();
+            this.valid = valid;
+            w.getBoundsInScreen(bounds);
+            if (bounds.isEmpty()) throw new IllegalStateException("无法读取窗口区域");
             digest = MessageDigest.getInstance("SHA-256");
-            include(pkg + "/" + window + "/" + epoch);
+            include(pkg + "/" + window + "/" + epoch + "/" + bounds.toShortString());
         }
 
-        boolean current() {
-            return epoch == windowEpoch.get() && revision == contentRevision.get();
+        boolean current() { return valid.getAsBoolean(); }
+
+        Scene withFrame(AndroidFrames.Frame frame) {
+            // Canvas-only UIs can change completely without a single node event.
+            String signature = scene.signature;
+            if (targets.isEmpty()) {
+                signature += "/" + Base64.getEncoder().encodeToString(digest.digest(frame.jpeg));
+            }
+            return new Scene(scene.window, scene.text, signature, frame.jpeg,
+                    frame.width, frame.height, frame.capturedNanos);
+        }
+
+        boolean allowsPoint(int x, int y) {
+            if (!bounds.contains(x, y)) return false;
+            for (Rect mask : masks) if (mask.contains(x, y)) return false;
+            return true;
+        }
+
+        private void mask(AccessibilityNodeInfo node) {
+            Rect rect = new Rect();
+            node.getBoundsInScreen(rect);
+            if (rect.isEmpty()) throw new IllegalStateException("无法确定遮挡区域");
+            rect.inset(-4, -4);
+            masks.add(rect);
+            include("mask/" + rect.toShortString());
         }
 
         boolean matches(AccessibilityNodeInfo n) {
@@ -279,13 +374,22 @@ public final class ScreenService extends AccessibilityService implements Surface
             if (--remaining < 0 || depth > 40 || !current()) {
                 throw new IllegalStateException("界面正在变化或控件过多");
             }
-            if (node == null) return;
+            if (node == null) throw new IllegalStateException("控件已变化");
             if (node.isVisibleToUser()) {
                 if (protectedNode(node)) {
                     throw new IllegalStateException("已跳过受保护的界面");
                 }
                 // A launcher may embed remote widgets. Do not expose or control them.
-                if (!matches(node)) return;
+                if (!matches(node)) {
+                    mask(node);
+                    return;
+                }
+                if (editor(node)) mask(node);
+                if (node.isSelected() || (node.isCheckable() && node.isChecked())) {
+                    Rect rect = new Rect();
+                    node.getBoundsInScreen(rect);
+                    if (!rect.isEmpty()) selection.add(rect);
+                }
                 Target item = new Target(node);
                 include(depth + "/" + item.identity);
                 include(item.label);

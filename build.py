@@ -41,6 +41,10 @@ def main():
     parser.add_argument("--sdk", default=os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT"))
     parser.add_argument("--jdk", default=os.environ.get("JAVA_HOME"))
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--probe", action="store_true",
+                        help="also build a standalone adb test JAR, never packaged in the APK")
+    parser.add_argument("--lab", action="store_true",
+                        help="enable run-as local model credentials on a dedicated debug phone")
     args = parser.parse_args()
     if args.mode != "test" and not args.sdk:
         parser.error("Set ANDROID_HOME or --sdk")
@@ -65,7 +69,8 @@ def main():
         if not tests:
             raise SystemExit("No tests found")
         pure = sorted(file for file in SRC.glob("*.java")
-                      if file.stem not in {"ScreenService", "MainActivity", "ChatBackend", "DiveService"})
+                      if file.stem not in {"ScreenService", "MainActivity", "ChatBackend",
+                                           "DiveService", "AndroidFrames", "LabEndpoints"})
         run(*javac, "-d", "tests", *pure, *tests)
         for case in tests:
             run(*java, "-ea", "-cp", "tests", "io.mobidive.app." + case.stem)
@@ -78,8 +83,14 @@ def main():
     tools = sdk / "build-tools" / TOOLS_VERSION
     aapt = tool(tools, "aapt2")
     run(aapt, "compile", "--dir", MAIN / "res", "-o", "res.zip")
+    manifest = MAIN / "AndroidManifest.xml"
+    if args.lab:
+        source = manifest.read_text(encoding="utf-8")
+        manifest = build / "AndroidManifest.xml"
+        manifest.write_text(source.replace("<application ", '<application android:debuggable="true" ', 1),
+                            encoding="utf-8")
     run(aapt, "link", "-o", "base.apk", "-I", platform, "--manifest",
-        MAIN / "AndroidManifest.xml", "--java", "gen", "res.zip")
+        manifest, "--java", "gen", "res.zip")
     run(*javac, "-cp", platform, "-d", "classes", *sorted(SRC.glob("*.java")),
         *sorted((build / "gen").rglob("*.java")))
     run(*java, "-cp", tools / "lib/d8.jar", "com.android.tools.r8.D8",
@@ -98,6 +109,15 @@ def main():
         "--out", DEBUG_APK, "aligned.apk")
     run(*sign, "verify", "--verbose", DEBUG_APK)
     print("Verified:", build / DEBUG_APK)
+    if args.probe:
+        run(*javac, "-cp", os.pathsep.join([str(platform), str(build / "classes")]),
+            "-d", "probe", *sorted((ROOT / "probe" / PKG).glob("*.java")))
+        jar = build / "NanoChute-probe.jar"
+        run(*java, "-cp", tools / "lib/d8.jar", "com.android.tools.r8.D8",
+            "--min-api", 33, "--lib", platform, "--output", jar,
+            *sorted((build / "classes").rglob("*.class")),
+            *sorted((build / "probe").rglob("*.class")))
+        print("Probe:", jar)
 
 
 if __name__ == "__main__":

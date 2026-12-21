@@ -1,4 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="screen_service_description">会话期间读取前台应用的可见文字和控件。在执行模式下可点按、滚动、返回或回到桌面。使用远程模型时控件文字可能发往你配置的服务，请避开敏感页面。</string>
+    <string name="screen_service_description">会话期间持续读取前台控件，可选截取应用窗口。在执行模式下可点按、滚动、返回或回到桌面。使用远端模型时，控件和截图可能发往所选服务，请避开敏感页面。</string>
 </resources>

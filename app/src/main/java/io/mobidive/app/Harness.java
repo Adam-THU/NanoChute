@@ -23,7 +23,7 @@ final class Harness implements AutoCloseable {
     private final ArrayDeque<String> history = new ArrayDeque<>();
     private long turn, revision, listeningTurn;
     private String goal = "", previous = "";
-    private boolean closed, held, wasHeld, interim, committedEarly, finalPending;
+    private boolean closed, held, wasHeld, interim, committedEarly, finalPending, resolved;
     private int remaining;
     private Scene lastScene;
     private Action lastAction;
@@ -43,6 +43,22 @@ final class Harness implements AutoCloseable {
     }
 
     synchronized long onset() {
+        return beginTurn(false);
+    }
+
+    synchronized boolean unheard(long id) {
+        return !closed && turn == id && finalPending && !resolved && !interim && !committedEarly;
+    }
+
+    /** Text is already an explicit goal. A new submission replaces the uncommitted plan. */
+    synchronized boolean text(String input) {
+        if (closed || input == null || input.trim().isEmpty() || input.trim().length() > 2048) return false;
+        beginTurn(true);
+        apply(new Update("replace", input.trim()), false);
+        return true;
+    }
+
+    private long beginTurn(boolean text) {
         if (closed) return -1;
         ++turn;
         ++revision;
@@ -52,18 +68,23 @@ final class Harness implements AutoCloseable {
         interim = false;
         committedEarly = false;
         finalPending = false;
+        resolved = false;
         notifyAll();
         actor.getQueue().clear();
         ears.getQueue().clear();
         final long now = revision;
-        control.execute(() -> {
+        if (text) {
+            // Both methods are non-blocking. Cancel before queuing the replacement.
+            model.cancelListening();
+            model.cancelDecision();
+        } else control.execute(() -> {
             synchronized (Harness.this) {
                 if (closed || now != revision) return;
                 if (listeningTurn != turn) model.cancelListening();
                 model.cancelDecision(); // schedules disconnect, never waits for the network
             }
         });
-        emit("voice.onset");
+        emit(text ? "text.onset" : "voice.onset");
         return turn;
     }
 
@@ -82,6 +103,7 @@ final class Harness implements AutoCloseable {
                 Update update = model.listen(samples, prior, partial);
                 synchronized (Harness.this) {
                     if (!current(id) || (partial && finalPending)) return;
+                    if (!partial) resolved = true;
                     emit((partial ? "prefix." : "voice.") + update.kind + " " + ms(start) + "ms");
                     apply(update, partial);
                     Harness.this.notifyAll();
@@ -89,7 +111,7 @@ final class Harness implements AutoCloseable {
             } catch (Exception error) {
                 synchronized (Harness.this) {
                     if (!current(id)) return;
-                    if (!partial) suspend("voice.failed");
+                    if (!partial) { resolved = true; suspend("voice.failed"); }
                     else emit("prefix.skipped");
                 }
             }
@@ -170,8 +192,12 @@ final class Harness implements AutoCloseable {
             }
             try {
                 Scene scene = surface.observe();
-                if (!valid(version)) return;
                 long t = System.nanoTime();
+                synchronized (this) {
+                    if (!valid(version)) return;
+                    emit("input." + (scene.jpeg == null ? "tree" : "jpeg " + scene.width
+                            + "x" + scene.height) + " age=" + ms(scene.capturedNanos) + "ms");
+                }
                 Action a = model.decide(instruction, trace, scene);
                 synchronized (this) {
                     // A complete clip can contain a correction. Do not dispatch a
@@ -179,6 +205,16 @@ final class Harness implements AutoCloseable {
                     while (valid(version) && interim && finalPending) wait();
                     if (!valid(version)) return;
                     emit("plan." + a.op + " " + ms(t) + "ms");
+                    if (!surface.current(scene)) {
+                        if (++stale > 1) { suspend("ui.rejected"); return; }
+                        emit("ui.refresh");
+                        continue;
+                    }
+                    if (a.op.equals("submitted")) {
+                        if (!interim) goal = "";
+                        suspend("task.submitted");
+                        return;
+                    }
                     if (a.op.equals("done")) {
                         if (!interim) goal = "";
                         suspend("task.done");
@@ -186,9 +222,9 @@ final class Harness implements AutoCloseable {
                     }
                     if (a.op.equals("wait")) { suspend("task.wait"); return; }
                     if (!a.executable()) { suspend("action.blocked"); return; }
-                    if (!execute) { suspend("preview." + a.op + " #" + a.target); return; }
+                    if (!execute) { suspend("preview." + a.op + " " + a.destination()); return; }
                     if (scene.sameSurface(lastScene) && lastAction != null
-                            && a.op.equals(lastAction.op) && a.target == lastAction.target) {
+                            && a.sameMove(lastAction)) {
                         suspend("action.duplicate");
                         return;
                     }
@@ -203,11 +239,11 @@ final class Harness implements AutoCloseable {
                     } else {
                         stale = 0;
                         remaining--;
-                        lastScene = scene;
+                        lastScene = scene.identity();
                         lastAction = a;
                         if (history.size() == LIMIT) history.removeFirst();
-                        history.addLast(a.op + " #" + a.target + " dispatched (old screen ID)");
-                        emit("dispatch." + a.op + " #" + a.target);
+                        history.addLast(a.op + " " + a.destination() + " (旧编号) " + new ActionMenu(scene).describe(a));
+                        emit("dispatch." + a.op + " " + a.destination());
                         // Allow at most one early dispatch. The full segment may
                         // change the goal. An already sent action is never undone.
                         if (interim) { committedEarly = true; return; }

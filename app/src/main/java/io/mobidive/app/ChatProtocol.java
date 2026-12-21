@@ -3,10 +3,31 @@ package io.mobidive.app;
 import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Base64;
 
 /** Shared wire-format invariants, with no Android or network dependencies. */
 final class ChatProtocol {
     private ChatProtocol() {}
+
+    // llama.cpp GBNF. Only constrain the wire format. No words from a task,
+    // app names, control labels, or coordinates are baked into these rules.
+    private static final String STRINGS =
+            "q ::= [\"]\n"
+          + "text ::= q ([^\"\\\\\\x00-\\x1F] | \"\\\\\" [\"\\\\/])+ q\n";
+    static final String LISTEN_GRAMMAR =
+            "root ::= \"{\" q \"kind\" q \":\" q (update | hold) \"}\"\n"
+          + "update ::= (\"replace\" | \"append\") q \",\" q \"goal\" q \":\" text\n"
+          + "hold ::= (\"cancel\" | \"wait\" | \"ignore\") q \",\" q \"goal\" q \":\" q q\n"
+          + STRINGS;
+
+    static String imageUrl(byte[] jpeg) {
+        if (jpeg == null || jpeg.length < 4 || jpeg.length > 1_400_000
+                || jpeg[0] != (byte) 0xff || jpeg[1] != (byte) 0xd8
+                || jpeg[jpeg.length - 2] != (byte) 0xff || jpeg[jpeg.length - 1] != (byte) 0xd9) {
+            throw new IllegalArgumentException("无效的 JPEG 画面");
+        }
+        return "data:image/jpeg;base64," + Base64.getEncoder().encodeToString(jpeg);
+    }
 
     static String url(String raw) {
         URI uri;

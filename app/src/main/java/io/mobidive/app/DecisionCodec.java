@@ -16,20 +16,31 @@ final class DecisionCodec {
     static Update update(String json) {
         DecisionCodec r = new DecisionCodec(json);
         String kind = r.required("kind", String.class);
-        String goal = r.required("goal", String.class).trim();
+        String goal = r.required("goal", String.class);
         if (r.fields.size() != 2 || !kind.matches("replace|append|cancel|wait|ignore")
                 || goal.length() > 1024 || !printable(goal)) throw invalid();
         boolean hasGoal = kind.equals("replace") || kind.equals("append");
-        if (hasGoal == goal.isEmpty()) throw invalid();
-        return new Update(kind, goal);
+        if (hasGoal ? goal.trim().isEmpty() : !goal.isEmpty()) throw invalid();
+        return new Update(kind, goal.trim());
     }
 
     static Action action(String json) {
+        return action(json, false);
+    }
+
+    static Action action(String json, boolean image) {
         DecisionCodec r = new DecisionCodec(json);
         String op = r.required("op", String.class);
         int target = r.required("target", Integer.class);
         String text = r.required("text", String.class);
         boolean sensitive = r.required("sensitive", Boolean.class);
+        if ("tap_xy".equals(op)) {
+            if (!image || r.fields.size() != 6 || target != 0 || !text.isEmpty()) throw invalid();
+            Action point = new Action(op, target, text, sensitive,
+                    r.required("x", Integer.class), r.required("y", Integer.class));
+            if (!point.validPoint()) throw invalid();
+            return point;
+        }
         if (r.fields.size() != 4 || !op.matches("tap|type|scroll_up|scroll_down|back|home|wait|done")
                 || text.length() > 512 || !printable(text)) throw invalid();
         boolean needsTarget = op.matches("tap|type|scroll_up|scroll_down");
@@ -75,7 +86,7 @@ final class DecisionCodec {
                 if (count == 0 || count > 6 || (count > 1 && input.charAt(start) == '0')) throw invalid();
                 value = Integer.parseInt(input.substring(start, pos));
             }
-            if (fields.put(key, value) != null || fields.size() > 4) throw invalid();
+            if (fields.put(key, value) != null || fields.size() > 6) throw invalid();
             if (peek() == '}') break;
             expect(',');
         } while (true);

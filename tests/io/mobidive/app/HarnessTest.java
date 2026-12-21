@@ -35,6 +35,7 @@ public final class HarnessTest {
 
     private static final class Rig implements Backend, Surface {
         final List<Update> clips = new CopyOnWriteArrayList<>();
+        final List<String> priors = new CopyOnWriteArrayList<>();
         final List<String> events = new ArrayList<>();
         final List<String> goals = new CopyOnWriteArrayList<>();
         final List<String> traces = new CopyOnWriteArrayList<>();
@@ -77,6 +78,7 @@ public final class HarnessTest {
         }
 
         @Override public Update listen(byte[] pcm, String previous, boolean partial) throws Exception {
+            priors.add(previous);
             if (listening != null) listening.pause();
             return clips.get(pcm[0]);
         }
@@ -129,6 +131,67 @@ public final class HarnessTest {
             check(r.goals.equals(Arrays.asList("one goal", "one goal", "one goal")), "Lost goal");
             check(r.traces.get(0).isEmpty() && r.traces.get(1).contains("#1")
                     && r.traces.get(2).contains("#2"), "Missing action history");
+        }
+    }
+
+    private static void textInput() throws Exception {
+        Rig r = new Rig(DONE, DONE);
+        Harness h = r.start(true);
+        char[] chars = new char[2048];
+        Arrays.fill(chars, 'x');
+        String limit = new String(chars);
+        try (Harness session = h) {
+            check(!session.text(null) && !session.text("") && !session.text("  \t\n")
+                    && !session.text(limit + "x"),
+                    "Accepted missing, blank or oversized text");
+            check(session.text("  first goal \n"), "Rejected valid text");
+            r.expect("t1 text.onset");
+            r.expect("t1 task.done");
+            check(session.text(limit), "Rejected goal at the length limit");
+            r.expect("t2 text.onset");
+            r.expect("t2 task.done");
+            check(r.goals.equals(Arrays.asList("first goal", limit)), "Unexpected text model input");
+            check(r.priors.isEmpty(), "Text input invoked audio inference");
+            r.say(session, "ignore", "");
+            r.expect("t3 task.idle");
+            check(r.priors.equals(Arrays.asList("")), "Completed text leaked into the next voice turn");
+            r.taps();
+        }
+        check(!h.text("after close"), "Closed session accepted text");
+    }
+
+    private static void textReplacesPendingDecision() throws Exception {
+        Rig r = new Rig(tap(11), tap(22), DONE);
+        r.deciding = new Gate();
+        try (Harness h = r.start(true)) {
+            check(h.text("old"), "Rejected first goal");
+            await(r.deciding.entered, "first text decision");
+            check(h.text("  new  "), "Rejected replacement");
+            r.expect("t2 text.onset");
+            r.deciding.release.countDown();
+            r.expect("t2 task.done");
+            r.taps(22);
+            check(r.priors.isEmpty(), "Text replacement invoked audio inference");
+            check(r.goals.equals(Arrays.asList("old", "new", "new")), "Goal was not replaced");
+            check(r.traces.get(1).isEmpty(), "Discarded action appeared in the new task");
+        }
+    }
+
+    private static void textOvertakesPendingVoice() throws Exception {
+        Rig r = new Rig(DONE);
+        r.listening = new Gate();
+        try (Harness h = r.start(true)) {
+            r.say(h, "replace", "old");
+            await(r.listening.entered, "original audio request");
+            check(h.text("replacement"), "Rejected text during voice inference");
+            r.expect("t2 text.onset");
+            r.expect("t2 task.done");
+            r.listening.release.countDown();
+            r.say(h, "ignore", "");
+            r.expect("t3 task.idle");
+            check(r.goals.equals(Arrays.asList("replacement")), "Late audio replaced text");
+            check(r.priors.equals(Arrays.asList("", "")), "Unexpected voice turn or prior goal");
+            r.taps();
         }
     }
 
@@ -283,6 +346,9 @@ public final class HarnessTest {
 
     public static void main(String[] args) throws Exception {
         observeUntilDone();
+        textInput();
+        textReplacesPendingDecision();
+        textOvertakesPendingVoice();
         interruptDecision("replace", "new", "new");
         interruptDecision("ignore", "", "old");
         interruptDecision("append", "more", "old\nmore");
@@ -299,6 +365,6 @@ public final class HarnessTest {
         repeatedPlanAfterPrefix();
         correctionInsideSameClip();
         stopAtCommit();
-        System.out.println("HarnessTest passed (17 scenarios)");
+        System.out.println("HarnessTest passed (20 scenarios)");
     }
 }
